@@ -1,0 +1,1828 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Мастерская — Учёт</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header>
+  <div class="header-inner">
+    <div class="brand" onclick="setTab('dashboard')">
+      <div class="brand-icon">💎</div>
+      <span>Мастерская</span>
+    </div>
+    <nav class="desktop-nav" id="desktopNav"></nav>
+    <div class="backup-bar">
+      <select id="roleSelect" onchange="changeRole(this.value)" style="width:auto;padding:5px 8px;font-size:12px;border-color:var(--gold);">
+        <option value="owner">👑 Владелец</option>
+        <option value="accountant">📊 Бухгалтер</option>
+        <option value="seller">💍 Продавец</option>
+      </select>
+      <button class="btn btn-sm" onclick="document.getElementById('sqlFile').click()" title="Загрузить данные из 0001_import_excel_2026.sql">📥 Импорт SQL</button>
+      <button class="btn btn-sm" onclick="exportBackup()" title="Скачать резервную копию">💾 Бэкап</button>
+      <button class="btn btn-sm" onclick="document.getElementById('jsonFile').click()" title="Восстановить из файла">📂 Загрузить</button>
+      <input type="file" id="sqlFile" accept=".sql,.txt" style="display:none" onchange="importSQL(event)" />
+      <input type="file" id="jsonFile" accept=".json" style="display:none" onchange="importBackup(event)" />
+    </div>
+  </div>
+</header>
+
+<main class="container" id="app"></main>
+
+<button class="fab" onclick="openAddModal()" title="Добавить операцию">+</button>
+<nav class="mobile-nav" id="mobileNav"></nav>
+
+<!-- Модальное окно добавления операции -->
+<div class="modal-backdrop" id="addModal" onclick="closeAddModal()">
+  <form class="modal" onclick="event.stopPropagation()" onsubmit="saveTransaction(event)">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h2>Новая операция</h2>
+      <button type="button" class="btn-icon" onclick="closeAddModal()">✕</button>
+    </div>
+    <div class="kind-switch">
+      <button type="button" class="kind-btn expense active" id="btnKindExpense" onclick="setModalKind('expense')">Расход</button>
+      <button type="button" class="kind-btn income" id="btnKindIncome" onclick="setModalKind('income')">Приход</button>
+    </div>
+    <div class="field">
+      <label>Сумма, ₽</label>
+      <input type="text" id="txAmount" inputmode="decimal" placeholder="0" style="font-size:26px;font-weight:700;height:52px;" required />
+    </div>
+    <div class="field">
+      <label>Категория</label>
+      <div class="cat-chips" id="modalCategories"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field">
+        <label>Кошелёк</label>
+        <select id="txWallet"></select>
+      </div>
+      <div class="field">
+        <label>Способ</label>
+        <select id="txMethod"></select>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="field">
+        <label>Дата</label>
+        <input type="date" id="txDate" required />
+      </div>
+      <div class="field">
+        <label>Заказ</label>
+        <select id="txOrder"></select>
+      </div>
+    </div>
+    <div class="field">
+      <label>Комментарий</label>
+      <input type="text" id="txComment" placeholder="Необязательно" />
+    </div>
+    <button type="submit" class="btn btn-gold" style="width:100%;justify-content:center;padding:11px;">Сохранить</button>
+  </form>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const INCOME_CATEGORIES = [
+  "авансы/заказ", "доплаты/заказ", "покупка", "инвестиция",
+  "перевод со счета", "перевод с терминала", "перевод со счета ИП",
+  "сбережения", "возврат переплаты"
+];
+
+const EXPENSE_CATEGORIES = [
+  "изготовление", "зарплата", "аренда", "лизинг", "продвижение",
+  "курьер", "оборудование", "упаковка", "офис", "налоги", "возврат",
+  "подарки", "личное", "доп", "перевод со счета", "перевод на счет",
+  "перевод на карту", "перевод на карту К", "пополнение счета",
+  "на сбережения", "размен"
+];
+
+const WALLETS = [
+  "сейф", "счет ИП", "карта", "терминал", "сбережения",
+  "сейф (доллар $)", "сейф (евро)", "доллар $"
+];
+
+const METHODS = ["наличные", "карта", "счет", "терминал"];
+
+const INTERNAL_PATTERNS = [
+  /^перевод/i, /^пополнение счета/i, /^сбережения$/i, /^на сбережения/i, /^размен/i
+];
+
+function isInternal(t) {
+  return INTERNAL_PATTERNS.some(p => p.test((t.category || "").trim()));
+}
+
+function rub(n) {
+  return new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 }).format(Math.round(Number(n) || 0)) + " ₽";
+}
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.style.display = "none", 2600);
+}
+
+const STORAGE_KEY = "studio_finance_v1";
+let state = {
+  transactions: [],
+  orders: [],
+  clients: [],
+  recurring_payments: [],
+  recurring_paid: [],
+  repairs: [],
+    masterclasses: [],
+  fund: {
+    goldNorm: 0,
+    goldPricePerGram: 0,
+    silverNorm: 0,
+    silverPricePerGram: 0,
+    gold: {
+      "Припой": 0,
+      "Изделия 585": 0,
+      "Лом 585": 0,
+      "Заготовки": 0,
+      "Литьё": 0,
+      "Белое золото": 0
+    },
+    silver: {
+      "Припой": 0,
+      "Изделия 925": 0,
+      "Лом 925": 0,
+      "Заготовки": 0,
+      "Литьё": 0
+    },
+    history: [],
+    ugarStats: []
+  },
+  stones: [],
+  stoneHistory: []
+};
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      state = { ...state, ...parsed, fund: { ...state.fund, ...(parsed.fund || {}) } };
+    }
+  } catch (e) { console.error(e); }
+}
+
+function saveState() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+let currentRole = localStorage.getItem("studio_role") || "owner";
+let currentTab = "dashboard";
+let selectedMonth = new Date().toISOString().slice(0, 7);
+let opFilterKind = "";
+let opFilterCat = "";
+let openOrderId = null;
+let clientSearch = "";
+
+const ALL_TABS = [
+  { id: "dashboard", label: "Обзор", icon: "01", roles: ["owner", "accountant", "seller"] },
+  { id: "fund", label: "Фонд", icon: "02", roles: ["owner", "accountant"] },
+  { id: "stones", label: "Камни", icon: "03", roles: ["owner", "accountant", "seller"] },
+  { id: "operations", label: "Операции", icon: "03", roles: ["owner", "accountant"] },
+  { id: "orders", label: "Заказы", icon: "04", roles: ["owner", "seller"] },
+  { id: "repairs", label: "Ремонты", icon: "05", roles: ["owner", "seller"] },
+  { id: "masterclasses", label: "Мастер-классы", icon: "06", roles: ["owner", "seller"] },
+  { id: "payments", label: "Платежи", icon: "07", roles: ["owner", "accountant"] },
+  { id: "clients", label: "Клиенты", icon: "08", roles: ["owner", "seller"] }
+];
+
+function changeRole(role) {
+  currentRole = role;
+  localStorage.setItem("studio_role", role);
+  const allowed = ALL_TABS.filter(t => t.roles.includes(currentRole));
+  if (!allowed.some(t => t.id === currentTab)) currentTab = allowed[0].id;
+  render();
+}
+
+const TABS = [
+  { id: "dashboard", label: "Обзор", icon: "📊" },
+  { id: "operations", label: "Операции", icon: "📋" },
+  { id: "orders", label: "Заказы", icon: "💍" },
+  { id: "payments", label: "Платежи", icon: "📅" },
+  { id: "clients", label: "Клиенты", icon: "👥" }
+];
+
+function setTab(tab) {
+  currentTab = tab;
+  render();
+}
+
+function changeMonth(delta) {
+  const [y, m] = selectedMonth.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  selectedMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  render();
+}
+
+function formatMonthLabel(ym) {
+  const [y, m] = ym.split("-").map(Number);
+  const name = new Date(y, m - 1, 1).toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+function summarize(txs) {
+  let income = 0, expense = 0;
+  const incMap = new Map(), expMap = new Map();
+  for (const t of txs) {
+    if (isInternal(t)) continue;
+    const amt = Number(t.amount) || 0;
+    if (t.kind === "income") {
+      income += amt;
+      incMap.set(t.category, (incMap.get(t.category) || 0) + amt);
+    } else {
+      expense += amt;
+      expMap.set(t.category, (expMap.get(t.category) || 0) + amt);
+    }
+  }
+  const sort = m => [...m.entries()].map(([category, total]) => ({ category, total })).sort((a, b) => b.total - a.total);
+  return { income, expense, profit: income - expense, incomeByCategory: sort(incMap), expenseByCategory: sort(expMap) };
+}
+
+function walletBalances() {
+  const m = new Map();
+  for (const w of WALLETS) m.set(w, 0);
+  for (const t of state.transactions) {
+    const amt = Number(t.amount) || 0;
+    m.set(t.wallet, (m.get(t.wallet) || 0) + (t.kind === "income" ? amt : -amt));
+  }
+  return [...m.entries()].map(([wallet, balance]) => ({ wallet, balance }));
+}
+
+function getUpcoming(month) {
+  const paidSet = new Set(state.recurring_paid.filter(p => p.month === month).map(p => p.recurring_id));
+  const today = new Date();
+  const curMonth = today.toISOString().slice(0, 7);
+  const day = today.getDate();
+  return state.recurring_payments
+    .filter(i => i.active !== false)
+    .map(i => {
+      let status = "later";
+      if (paidSet.has(i.id)) status = "paid";
+      else if (month < curMonth) status = "overdue";
+      else if (month > curMonth) status = "later";
+      else if (i.day_of_month < day) status = "overdue";
+      else if (i.day_of_month - day <= 5) status = "soon";
+      return { ...i, status };
+    })
+    .sort((a, b) => a.day_of_month - b.day_of_month);
+}
+
+function monthSwitcherHTML() {
+  return `
+    <div class="month-switcher">
+      <button onclick="changeMonth(-1)">‹</button>
+      <span>${formatMonthLabel(selectedMonth)}</span>
+      <button onclick="changeMonth(1)">›</button>
+    </div>
+  `;
+}
+
+function renderDashboard() {
+  const monthTx = state.transactions.filter(t => (t.date || "").startsWith(selectedMonth));
+  const s = summarize(monthTx);
+  const wallets = walletBalances();
+  const unpaid = getUpcoming(selectedMonth).filter(u => u.status !== "paid");
+  const maxCat = s.expenseByCategory[0]?.total || 1;
+  const mOrders = state.orders.filter(o => (o.created_at || "").startsWith(selectedMonth));
+  const ordDone = mOrders.filter(o => o.status === "готов" || o.status === "выдан").length;
+  const ordWork = mOrders.filter(o => o.status === "в работе").length;
+
+  const mRepairs = state.repairs.filter(r => (r.date || "").startsWith(selectedMonth));
+  const repDone = mRepairs.filter(r => r.status === "готов" || r.status === "выдан").length;
+  const repWork = mRepairs.filter(r => r.status === "в работе").length;
+
+  const mMK = state.masterclasses.filter(m => (m.date || "").startsWith(selectedMonth));
+  const mkDone = mMK.filter(m => m.status === "проведён").length;
+  const mkPlan = mMK.filter(m => m.status !== "проведён").length;
+  const goldTotal = Object.values(state.fund.gold || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  const silverTotal = Object.values(state.fund.silver || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  const goldDiff = goldTotal - (Number(state.fund.goldNorm) || 0);
+  const silverDiff = silverTotal - (Number(state.fund.silverNorm) || 0);
+  const rubWallets = ["сейф", "счет ИП", "карта", "терминал", "сбережения"];
+  const moneyTotal = wallets.filter(w => rubWallets.includes(w.wallet)).reduce((a, b) => a + b.balance, 0);
+
+  return `
+    <div class="page-head">
+      <h1>Обзор</h1>
+      ${monthSwitcherHTML()}
+    </div>
+       ${currentRole === "owner" ? `
+      <div class="card hero-card">
+        <div class="stat-label">Чистая прибыль</div>
+        <div class="hero-profit tabular ${s.profit < 0 ? "text-danger" : "text-gold"}">${rub(s.profit)}</div>
+        <div class="grid-2">
+          <div class="stat-box">
+            <div class="stat-label text-success">↗ Выручка</div>
+            <div class="stat-val tabular">${rub(s.income)}</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label text-danger">↘ Расходы</div>
+            <div class="stat-val tabular">${rub(s.expense)}</div>
+          </div>
+        </div>
+      </div>
+    ` : ""}
+
+    <div class="grid-3" style="margin-bottom:16px;">
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">💍 Заказы</div>
+        <div style="margin-top:6px;font-size:14px;">
+          Выполнено: <strong class="tabular text-success">${ordDone}</strong><br>
+          В работе: <strong class="tabular text-warning">${ordWork}</strong>
+        </div>
+      </div>
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">🛠 Ремонты</div>
+        <div style="margin-top:6px;font-size:14px;">
+          Выполнено: <strong class="tabular text-success">${repDone}</strong><br>
+          В работе: <strong class="tabular text-warning">${repWork}</strong>
+        </div>
+      </div>
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">🎓 Мастер-классы</div>
+        <div style="margin-top:6px;font-size:14px;">
+          Проведено: <strong class="tabular text-success">${mkDone}</strong><br>
+          Предстоит: <strong class="tabular text-gold">${mkPlan}</strong>
+        </div>
+      </div>
+    </div>
+
+    ${currentRole !== "seller" ? `
+      <div class="card" style="margin-bottom:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <h2>Фонд мастерской</h2>
+          <button class="btn btn-sm" onclick="setTab('fund')">Подробнее</button>
+        </div>
+        <div class="grid-3">
+          <div class="stat-box" style="cursor:pointer;" onclick="setTab('fund')">
+            <div class="stat-label">Золото (норма ${state.fund.goldNorm} г)</div>
+            <div class="stat-val tabular text-gold">${goldTotal.toFixed(2)} г</div>
+            <div style="font-size:12px;margin-top:4px;" class="${goldDiff < 0 ? "text-danger" : "text-success"}">
+              ${goldDiff < 0
+                ? `Докупить: ${Math.abs(goldDiff).toFixed(2)} г (${rub(Math.abs(goldDiff) * state.fund.goldPricePerGram)})`
+                : `Норма выполнена (+${goldDiff.toFixed(2)} г)`}
+            </div>
+          </div>
+          <div class="stat-box" style="cursor:pointer;" onclick="setTab('fund')">
+            <div class="stat-label">Серебро (норма ${state.fund.silverNorm} г)</div>
+            <div class="stat-val tabular">${silverTotal.toFixed(2)} г</div>
+            <div style="font-size:12px;margin-top:4px;" class="${silverDiff < 0 ? "text-danger" : "text-success"}">
+              ${silverDiff < 0
+                ? `Докупить: ${Math.abs(silverDiff).toFixed(2)} г (${rub(Math.abs(silverDiff) * state.fund.silverPricePerGram)})`
+                : `Норма выполнена (+${silverDiff.toFixed(2)} г)`}
+            </div>
+          </div>
+          <div class="stat-box" style="cursor:pointer;" onclick="setTab('operations')">
+            <div class="stat-label">Деньги в обороте</div>
+            <div class="stat-val tabular text-success">${rub(moneyTotal)}</div>
+            <div class="text-muted" style="font-size:12px;margin-top:4px;">Все рублёвые счета</div>
+          </div>
+        </div>
+      </div>
+    ` : ""}
+
+    ${unpaid.length > 0 ? `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h2>Скоро оплатить</h2>
+          <button class="btn btn-sm" onclick="setTab('payments')">Все</button>
+        </div>
+        <ul class="list">
+          ${unpaid.slice(0, 5).map(u => `
+            <li class="list-item" style="background:var(--secondary);border:none;">
+              <div>
+                <div style="font-weight:500;font-size:14px;">${esc(u.title)}</div>
+                <div style="font-size:12px;" class="${u.status === "overdue" ? "text-danger" : u.status === "soon" ? "text-warning" : "text-muted"}">
+                  ${u.status === "overdue" ? "⚠ просрочено, " : ""}до ${u.day_of_month} числа
+                </div>
+              </div>
+              <div class="tabular" style="font-weight:600;">${rub(u.amount)}</div>
+            </li>
+          `).join("")}
+        </ul>
+      </div>
+    ` : ""}
+
+    <div class="grid-2-lg">
+      <div class="card">
+        <h2 style="margin-bottom:10px;">Куда ушли деньги</h2>
+        ${s.expenseByCategory.length === 0 ? `<p class="text-muted" style="font-size:14px;">В этом месяце расходов нет.</p>` : ""}
+        ${s.expenseByCategory.map(c => `
+          <div class="cat-row" onclick="goToOps('expense', '${esc(c.category)}')">
+            <div class="cat-top">
+              <span>${esc(c.category)}</span>
+              <span class="tabular">${rub(c.total)} ›</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${(c.total / maxCat) * 100}%"></div></div>
+          </div>
+        `).join("")}
+      </div>
+
+      <div class="card">
+        <h2 style="margin-bottom:10px;">Откуда пришли</h2>
+        ${s.incomeByCategory.length === 0 ? `<p class="text-muted" style="font-size:14px;">В этом месяце приходов нет.</p>` : ""}
+        ${s.incomeByCategory.map(c => `
+          <div class="cat-row" onclick="goToOps('income', '${esc(c.category)}')">
+            <div class="cat-top">
+              <span>${esc(c.category)}</span>
+              <span class="tabular text-success">${rub(c.total)} ›</span>
+            </div>
+          </div>
+        `).join("")}
+
+        <h2 style="margin:18px 0 8px;">💳 Где деньги сейчас</h2>
+        ${wallets.map(w => `
+          <div style="display:flex;justify-content:space-between;padding:6px 8px;font-size:14px;">
+            <span class="text-muted">${esc(w.wallet)}</span>
+            <span class="tabular ${w.balance < 0 ? "text-danger" : ""}">
+              ${w.wallet.includes("$") || w.wallet.toLowerCase().includes("евро") ? new Intl.NumberFormat("ru-RU").format(w.balance) : rub(w.balance)}
+            </span>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function goToOps(kind, cat) {
+  opFilterKind = kind;
+  opFilterCat = cat;
+  setTab("operations");
+}
+
+function renderOperations() {
+  const list = state.transactions
+    .filter(t => (t.date || "").startsWith(selectedMonth) && (!opFilterKind || t.kind === opFilterKind) && (!opFilterCat || t.category === opFilterCat))
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const s = summarize(list);
+
+  const byDate = new Map();
+  for (const t of list) byDate.set(t.date, [...(byDate.get(t.date) || []), t]);
+
+  return `
+    <div class="page-head">
+      <h1>Операции</h1>
+      ${monthSwitcherHTML()}
+    </div>
+    <div class="pills">
+      <button class="pill ${opFilterKind === "" ? "active" : ""}" onclick="opFilterKind='';opFilterCat='';render()">Все</button>
+      <button class="pill ${opFilterKind === "income" ? "active" : ""}" onclick="opFilterKind='income';opFilterCat='';render()">Приходы</button>
+      <button class="pill ${opFilterKind === "expense" ? "active" : ""}" onclick="opFilterKind='expense';opFilterCat='';render()">Расходы</button>
+      ${opFilterCat ? `<button class="pill active" onclick="opFilterCat='';render()">${esc(opFilterCat)} ✕</button>` : ""}
+    </div>
+    <div class="grid-2" style="margin-bottom:16px;">
+      <div class="card" style="margin:0;padding:12px;">Приход: <strong class="tabular text-success">${rub(s.income)}</strong></div>
+      <div class="card" style="margin:0;padding:12px;">Расход: <strong class="tabular text-danger">${rub(s.expense)}</strong></div>
+    </div>
+    ${list.length === 0 ? `<p class="text-muted" style="text-align:center;padding:30px 0;">Нет операций за этот период.</p>` : ""}
+    ${[...byDate.entries()].map(([date, items]) => `
+      <div style="margin-bottom:16px;">
+        <div class="text-muted" style="font-size:12px;text-transform:uppercase;margin-bottom:6px;font-weight:600;">
+          ${new Date(date + "T00:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "long", weekday: "short" })}
+        </div>
+        <ul class="list">
+          ${items.map(t => `
+            <li class="list-item">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:500;font-size:14px;">${esc(t.comment || t.category)}</div>
+                <div class="text-muted" style="font-size:12px;">
+                  ${esc(t.category)} · ${esc(t.wallet)}${t.method ? ` · ${esc(t.method)}` : ""}${isInternal(t) ? " · перемещение" : ""}
+                </div>
+              </div>
+              <div class="tabular ${t.kind === "income" ? "text-success" : ""}" style="font-weight:600;font-size:14px;">
+                ${t.kind === "income" ? "+" : "−"}${rub(t.amount)}
+              </div>
+              <button class="btn-icon" onclick="deleteTx('${t.id}')" title="Удалить">🗑</button>
+            </li>
+          `).join("")}
+        </ul>
+      </div>
+    `).join("")}
+  `;
+}
+
+function deleteTx(id) {
+  if (!confirm("Удалить операцию?")) return;
+  state.transactions = state.transactions.filter(t => t.id !== id);
+  saveState();
+  showToast("Удалено");
+  render();
+}
+
+function renderOrders() {
+  return `
+    <div class="page-head"><h1>Заказы</h1></div>
+    <form class="card form-grid" onsubmit="createOrder(event)">
+      <input id="ordTitle" placeholder="Изделие, напр. кольцо 585" required />
+      ${state.clients.length > 0 ? `
+        <select id="ordClientId">
+          <option value="">— клиент —</option>
+          ${state.clients.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}
+        </select>
+      ` : `<input id="ordClientName" placeholder="Клиент" />`}
+      <input id="ordPrice" inputmode="decimal" placeholder="Цена" />
+      <button type="submit" class="btn btn-gold">Создать</button>
+    </form>
+
+    ${state.orders.length === 0 ? `<p class="text-muted" style="text-align:center;padding:24px;">Заказов пока нет. Создайте первый: к нему можно привязать аванс, доплату и траты.</p>` : ""}
+
+    <ul class="list">
+      ${state.orders.map(o => {
+        const items = state.transactions.filter(t => t.order_id === o.id);
+        const inc = items.filter(t => t.kind === "income").reduce((s, t) => s + Number(t.amount), 0);
+        const exp = items.filter(t => t.kind === "expense").reduce((s, t) => s + Number(t.amount), 0);
+        const isOpen = openOrderId === o.id;
+        return `
+          <li class="card" style="padding:0;overflow:hidden;margin-bottom:8px;">
+            <div onclick="openOrderId = '${isOpen ? "" : o.id}'; render();" style="padding:14px 16px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;gap:12px;">
+              <div>
+                <div style="font-weight:600;"><span class="text-gold">№${o.num || "—"}</span> · ${esc(o.title)}</div>
+                <div class="text-muted" style="font-size:12px;">${esc(o.client || "—")} · ${esc(o.status)}${o.price ? ` · цена ${rub(o.price)}` : ""}</div>
+              </div>
+              <div style="text-align:right;">
+                <div class="tabular ${inc - exp < 0 ? "text-danger" : "text-gold"}" style="font-weight:700;font-size:14px;">${rub(inc - exp)}</div>
+                <div class="text-muted" style="font-size:11px;">прибыль ${isOpen ? "▲" : "▼"}</div>
+              </div>
+            </div>
+            ${isOpen ? `
+              <div style="border-top:1px solid var(--border);padding:14px 16px;">
+                <div class="grid-3" style="margin-bottom:12px;">
+                  <div class="stat-box"><div class="stat-label">Получено</div><div class="tabular text-success" style="font-weight:600;">${rub(inc)}</div></div>
+                  <div class="stat-box"><div class="stat-label">Траты</div><div class="tabular text-danger" style="font-weight:600;">${rub(exp)}</div></div>
+                  <div class="stat-box"><div class="stat-label">Остаток</div><div class="tabular" style="font-weight:600;">${rub(Math.max(0, Number(o.price) - inc))}</div></div>
+                </div>
+                <ul class="list" style="margin-bottom:12px;">
+                  ${items.map(t => `
+                    <li style="display:flex;justify-content:space-between;font-size:13px;">
+                      <span class="text-muted">${t.date.slice(5).split("-").reverse().join(".")} · ${esc(t.category)}${t.comment ? ` · ${esc(t.comment)}` : ""}</span>
+                      <span class="tabular ${t.kind === "income" ? "text-success" : ""}">${t.kind === "income" ? "+" : "−"}${rub(t.amount)}</span>
+                    </li>
+                  `).join("")}
+                </ul>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                  <button class="btn btn-sm" onclick="openAddModal({ kind:'income', category:'${inc > 0 ? "доплаты/заказ" : "авансы/заказ"}', orderId:'${o.id}' })">+ Оплата</button>
+                  <button class="btn btn-sm" onclick="printOrderReceipt('${o.id}')">🖨 Квитанция</button>
+                  <button class="btn btn-sm" onclick="openAddModal({ kind:'expense', category:'изготовление', orderId:'${o.id}' })">− Трата</button>
+                  <select style="width:auto;padding:5px 8px;font-size:12px;" onchange="updateOrderStatus('${o.id}', this.value)">
+                    ${["в работе", "готов", "выдан"].map(st => `<option ${o.status === st ? "selected" : ""}>${st}</option>`).join("")}
+                  </select>
+                  <button class="btn-icon" onclick="deleteOrder('${o.id}')" title="Удалить заказ">🗑</button>
+                </div>
+              </div>
+            ` : ""}
+          </li>
+        `;
+      }).join("")}
+    </ul>
+  `;
+}
+
+function createOrder(e) {
+  e.preventDefault();
+  const title = document.getElementById("ordTitle").value.trim();
+  if (!title) return;
+  const cidEl = document.getElementById("ordClientId");
+  const cnameEl = document.getElementById("ordClientName");
+  const clientId = cidEl ? cidEl.value : "";
+  const clientName = cnameEl ? cnameEl.value.trim() : (state.clients.find(c => c.id === clientId)?.name || "");
+  const price = Number(document.getElementById("ordPrice").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  state.orders.unshift({
+    id: uid(), title, client: clientName || null, client_id: clientId || null,
+    price, status: "в работе", created_at: new Date().toISOString()
+  });
+  saveState();
+  showToast("Заказ создан");
+  render();
+}
+
+function updateOrderStatus(id, status) {
+  const o = state.orders.find(x => x.id === id);
+  if (o) { o.status = status; saveState(); render(); }
+}
+
+function deleteOrder(id) {
+  if (!confirm("Удалить заказ?")) return;
+  state.orders = state.orders.filter(x => x.id !== id);
+  saveState();
+  render();
+}
+
+function printOrderReceipt(id) {
+  const o = state.orders.find(x => x.id === id);
+  if (!o) return;
+  const paid = state.transactions.filter(t => t.order_id === o.id && t.kind === "income");
+  const totalPaid = paid.reduce((s, p) => s + Number(p.amount), 0);
+  const rows = paid.map(p => `<tr><td>${p.date.split("-").reverse().join(".")}</td><td>${esc(p.method || p.wallet || "—")}</td><td style="text-align:right">${rub(p.amount)}</td></tr>`).join("");
+  const w = window.open("", "_blank", "width=460,height=640");
+  if (!w) return;
+  w.document.write(`<!doctype html><html lang="ru"><meta charset="utf-8"><title>Квитанция</title>
+    <style>body{font:14px/1.5 -apple-system,sans-serif;max-width:400px;margin:28px auto;color:#111}h1{font-size:18px;margin:0 0 4px}table{width:100%;border-collapse:collapse;margin:14px 0}td,th{border-bottom:1px solid #ddd;padding:6px 0;text-align:left}.tot td{border:0;font-weight:600;padding-top:10px}@media print{button{display:none}}</style>
+    <h1>Квитанция мастерской</h1><div>от ${new Date().toLocaleDateString("ru-RU")}</div>
+    <p><b>Изделие:</b> ${esc(o.title)}<br><b>Клиент:</b> ${esc(o.client || "—")}</p>
+    <table><thead><tr><th>Дата</th><th>Способ</th><th style="text-align:right">Сумма</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="3">Оплат пока нет</td></tr>`}
+    <tr class="tot"><td colspan="2">Стоимость заказа</td><td style="text-align:right">${rub(o.price)}</td></tr>
+    <tr class="tot"><td colspan="2">Оплачено</td><td style="text-align:right">${rub(totalPaid)}</td></tr>
+    <tr class="tot"><td colspan="2">Остаток к оплате</td><td style="text-align:right">${rub(Math.max(0, Number(o.price) - totalPaid))}</td></tr>
+    </tbody></table><button onclick="window.print()">Печать / PDF</button></html>`);
+  w.document.close();
+}
+
+function renderPayments() {
+  const list = getUpcoming(selectedMonth);
+  const total = list.reduce((s, r) => s + Number(r.amount), 0);
+  const left = list.filter(r => r.status !== "paid").reduce((s, r) => s + Number(r.amount), 0);
+  const stMap = { paid: "оплачено", overdue: "просрочено", soon: "скоро", later: "ожидает" };
+
+  return `
+    <div class="page-head">
+      <h1>Ежемесячные платежи</h1>
+      ${monthSwitcherHTML()}
+    </div>
+    <div class="grid-2" style="margin-bottom:16px;">
+      <div class="card" style="margin:0;padding:12px;"><div class="stat-label">Всего в месяц</div><div class="stat-val tabular">${rub(total)}</div></div>
+      <div class="card" style="margin:0;padding:12px;"><div class="stat-label">Осталось оплатить</div><div class="stat-val tabular text-gold">${rub(left)}</div></div>
+    </div>
+    <ul class="list" style="margin-bottom:16px;">
+      ${list.map(r => `
+        <li class="list-item">
+          <div>
+            <div style="font-weight:600;">${esc(r.title)}</div>
+            <div class="text-muted" style="font-size:12px;">
+              ${r.day_of_month} числа · ${esc(r.category)} · ${esc(r.wallet)} ·
+              <span class="${r.status === "overdue" ? "text-danger" : r.status === "soon" ? "text-warning" : r.status === "paid" ? "text-success" : ""}">${stMap[r.status]}</span>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="tabular" style="font-weight:600;">${rub(r.amount)}</span>
+            ${r.status !== "paid" ? `<button class="btn btn-gold btn-sm" onclick="payRecurring('${r.id}')">✓ Оплачено</button>` : ""}
+            <button class="btn-icon" onclick="deleteRecurring('${r.id}')">🗑</button>
+          </div>
+        </li>
+      `).join("")}
+      ${list.length === 0 ? `<p class="text-muted" style="text-align:center;padding:20px;">Добавьте аренду, лизинг и зарплаты ниже.</p>` : ""}
+    </ul>
+    <form class="card" onsubmit="createRecurring(event)">
+      <h2 style="margin-bottom:10px;">Новый ежемесячный платёж</h2>
+      <div class="grid-3" style="margin-bottom:8px;">
+        <input id="recTitle" placeholder="Аренда мастерской" required />
+        <input id="recAmount" inputmode="decimal" placeholder="Сумма" required />
+        <input id="recDay" type="number" min="1" max="28" value="1" placeholder="Число" />
+      </div>
+      <div class="grid-2" style="margin-bottom:10px;">
+        <select id="recCat">${EXPENSE_CATEGORIES.map(c => `<option ${c === "аренда" ? "selected" : ""}>${c}</option>`).join("")}</select>
+        <select id="recWallet">${METHODS.map(m => `<option>${m}</option>`).join("")}</select>
+      </div>
+      <button type="submit" class="btn btn-gold" style="width:100%;justify-content:center;">Добавить</button>
+    </form>
+  `;
+}
+
+function createRecurring(e) {
+  e.preventDefault();
+  const title = document.getElementById("recTitle").value.trim();
+  const amount = Number(document.getElementById("recAmount").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  const day = Math.min(28, Math.max(1, Number(document.getElementById("recDay").value) || 1));
+  if (!title) return;
+  state.recurring_payments.push({
+    id: uid(), title, amount, day_of_month: day,
+    category: document.getElementById("recCat").value,
+    wallet: document.getElementById("recWallet").value, active: true
+  });
+  saveState();
+  showToast("Платёж добавлен");
+  render();
+}
+
+function payRecurring(id) {
+  const r = state.recurring_payments.find(x => x.id === id);
+  if (!r) return;
+  const txId = uid();
+  state.transactions.unshift({
+    id: txId, kind: "expense", category: r.category, amount: r.amount,
+    wallet: r.wallet, method: r.wallet, date: new Date().toISOString().slice(0, 10),
+    comment: r.title, order_id: null
+  });
+  state.recurring_paid.push({ recurring_id: r.id, month: selectedMonth, transaction_id: txId });
+  saveState();
+  showToast("Отмечено и записано в расходы");
+  render();
+}
+
+function deleteRecurring(id) {
+  if (!confirm("Удалить этот ежемесячный платёж?")) return;
+  state.recurring_payments = state.recurring_payments.filter(x => x.id !== id);
+  saveState();
+  render();
+}
+
+function renderRepairs() {
+  return `
+    <div class="page-head"><h1>Ремонты</h1></div>
+    <form class="card" onsubmit="createRepair(event)">
+      <div class="grid-2" style="margin-bottom:8px;">
+        <input id="repTitle" placeholder="Что ремонтируем (напр. пайка цепи 585)" required />
+        <input id="repClient" placeholder="Клиент / телефон" />
+      </div>
+           <div class="grid-2" style="margin-bottom:8px;">
+        <input id="repPrice" inputmode="decimal" placeholder="Цена работы, ₽" />
+        <select id="repMetal">
+          <option value="gold">Припой: Золото</option>
+          <option value="silver">Припой: Серебро</option>
+        </select>
+      </div>
+      <div class="grid-2">
+        <input id="repSolder" inputmode="decimal" placeholder="Расход припоя, г (напр. 0.06)" />
+        <button type="submit" class="btn btn-gold" style="justify-content:center;">Добавить ремонт</button>
+      </div>
+
+    ${state.repairs.length === 0 ? `<p class="text-muted" style="text-align:center;padding:24px;">Ремонтов пока нет.</p>` : ""}
+
+    <ul class="list">
+      ${state.repairs.map(r => `
+        <li class="card" style="margin-bottom:8px;padding:14px 16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:600;"><span class="text-gold">№${r.num || "—"}</span> · ${esc(r.title)}</div>
+              <div class="text-muted" style="font-size:12px;">
+                ${r.date.split("-").reverse().join(".")} · Клиент: ${esc(r.client || "—")} · Припой: <strong class="text-gold">${r.solder || 0} г</strong>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="tabular" style="font-weight:700;">${rub(r.price)}</span>
+              ${!r.paid ? `<button class="btn btn-gold btn-sm" onclick="payRepair('${r.id}')">✓ Оплачено</button>` : `<span class="text-success" style="font-size:12px;font-weight:600;">Оплачено</span>`}
+              <select style="width:auto;padding:5px 8px;font-size:12px;" onchange="updateRepairStatus('${r.id}', this.value)">
+                ${["в работе", "готов", "выдан"].map(st => `<option ${r.status === st ? "selected" : ""}>${st}</option>`).join("")}
+              </select>
+              ${currentRole === "owner" ? `<button class="btn-icon" onclick="deleteRepair('${r.id}')">🗑</button>` : ""}
+            </div>
+          </div>
+        </li>
+      `).join("")}
+    </ul>
+  `;
+}
+
+function createRepair(e) {
+  e.preventDefault();
+  const title = document.getElementById("repTitle").value.trim();
+  if (!title) return;
+  const price = Number(document.getElementById("repPrice").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  const solder = Number(document.getElementById("repSolder").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  const metal = document.getElementById("repMetal").value;
+  const nextNum = state.repairs.reduce((max, r) => Math.max(max, r.num || 0), 0) + 1;
+
+  state.repairs.unshift({
+    id: uid(), num: nextNum, title,
+    client: document.getElementById("repClient").value.trim() || null,
+    price, solder, metal, status: "в работе", paid: false,
+    date: new Date().toISOString().slice(0, 10)
+  });
+
+  if (solder > 0) {
+    const bucket = metal === "gold" ? state.fund.gold : state.fund.silver;
+    bucket["Припой"] = Math.max(0, (Number(bucket["Припой"]) || 0) - solder);
+    state.fund.history = state.fund.history || [];
+    state.fund.history.unshift({
+      id: uid(),
+      date: new Date().toLocaleString("ru-RU"),
+      metal,
+      category: "Припой",
+      delta: -solder,
+      note: `Ремонт №${nextNum}: ${title}`,
+      role: currentRole
+    });
+  }
+
+  saveState();
+  showToast(solder > 0 ? `Ремонт №${nextNum} добавлен, списано ${solder} г припоя` : `Ремонт №${nextNum} добавлен`);
+  render();
+}
+
+function payRepair(id) {
+  const r = state.repairs.find(x => x.id === id);
+  if (!r || r.paid) return;
+  r.paid = true;
+  if (r.status === "в работе") r.status = "готов";
+  if (r.price > 0) {
+    state.transactions.unshift({
+      id: uid(), kind: "income", category: "доплаты/заказ", amount: r.price,
+      wallet: "сейф", method: "наличные", date: new Date().toISOString().slice(0, 10),
+      comment: `Ремонт №${r.num}: ${r.title} (припой ${r.solder} г)`, order_id: null
+    });
+  }
+  saveState();
+  showToast("Оплата за ремонт записана в выручку");
+  render();
+}
+
+function updateRepairStatus(id, status) {
+  const r = state.repairs.find(x => x.id === id);
+  if (r) { r.status = status; saveState(); render(); }
+}
+
+function deleteRepair(id) {
+  if (!confirm("Удалить запись о ремонте?")) return;
+  state.repairs = state.repairs.filter(x => x.id !== id);
+  saveState();
+  render();
+}
+
+function renderMasterclasses() {
+  return `
+    <div class="page-head"><h1>Мастер-классы</h1></div>
+    <form class="card" onsubmit="createMK(event)">
+      <div class="grid-2" style="margin-bottom:8px;">
+        <input id="mkTitle" placeholder="Тема (напр. Обручальные кольца)" required />
+        <input id="mkDate" type="date" value="${new Date().toISOString().slice(0, 10)}" required />
+      </div>
+      <div class="grid-3">
+        <input id="mkSpots" type="number" min="1" max="20" value="4" placeholder="Всего мест" />
+        <input id="mkPrice" inputmode="decimal" placeholder="Цена с человека, ₽" />
+        <button type="submit" class="btn btn-gold" style="justify-content:center;">Создать МК</button>
+      </div>
+    </form>
+
+    ${state.masterclasses.length === 0 ? `<p class="text-muted" style="text-align:center;padding:24px;">Мастер-классов пока нет.</p>` : ""}
+
+    <ul class="list">
+      ${state.masterclasses.map(m => {
+        const guests = m.guests || [];
+        const free = Math.max(0, (m.spots || 4) - guests.length);
+        return `
+          <li class="card" style="margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div>
+                <div style="font-weight:600;font-size:16px;">${esc(m.title)}</div>
+                <div class="text-muted" style="font-size:12px;">
+                  Дата: ${m.date.split("-").reverse().join(".")} · Цена: <strong class="text-gold">${rub(m.price)}</strong> ·
+                  Свободно мест: <strong class="${free === 0 ? "text-danger" : "text-success"}">${free} из ${m.spots}</strong>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <select style="width:auto;padding:5px 8px;font-size:12px;" onchange="updateMKStatus('${m.id}', this.value)">
+                  <option value="предстоит" ${m.status !== "проведён" ? "selected" : ""}>предстоит</option>
+                  <option value="проведён" ${m.status === "проведён" ? "selected" : ""}>проведён</option>
+                </select>
+                ${currentRole === "owner" ? `<button class="btn-icon" onclick="deleteMK('${m.id}')">Удалить</button>` : ""}
+              </div>
+            </div>
+
+            ${guests.length > 0 ? `
+              <ul class="list" style="margin-bottom:10px;">
+                ${guests.map((g, idx) => `
+                  <li style="background:var(--secondary);padding:8px 12px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:13px;">${idx + 1}. <strong>${esc(g.name)}</strong> ${g.phone ? `(${esc(g.phone)})` : ""}</span>
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      ${!g.paid ? `<button class="btn btn-gold btn-sm" onclick="payMKGuest('${m.id}', ${idx})">Оплатил (${rub(m.price)})</button>` : `<span class="text-success" style="font-size:12px;font-weight:600;">Оплачено</span>`}
+                      ${currentRole === "owner" ? `<button class="btn-icon" onclick="removeMKGuest('${m.id}', ${idx})">x</button>` : ""}
+                    </div>
+                  </li>
+                `).join("")}
+              </ul>
+            ` : ""}
+
+            ${free > 0 ? `
+              <form style="display:flex;gap:8px;flex-wrap:wrap;" onsubmit="addMKGuest(event, '${m.id}')">
+                <input id="gName_${m.id}" placeholder="Имя участника" style="flex:1;min-width:140px;" required />
+                <input id="gPhone_${m.id}" placeholder="Телефон" style="flex:1;min-width:120px;" />
+                <button type="submit" class="btn btn-sm">+ Записать</button>
+              </form>
+            ` : `<div class="text-warning" style="font-size:12px;">Все места заняты</div>`}
+          </li>
+        `;
+      }).join("")}
+    </ul>
+  `;
+}
+
+function createMK(e) {
+  e.preventDefault();
+  const title = document.getElementById("mkTitle").value.trim();
+  if (!title) return;
+  const price = Number(document.getElementById("mkPrice").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  const spots = Math.max(1, Number(document.getElementById("mkSpots").value) || 4);
+  state.masterclasses.unshift({
+    id: uid(), title,
+    date: document.getElementById("mkDate").value,
+    spots, price, status: "предстоит", guests: []
+  });
+  saveState();
+  showToast("Мастер-класс создан");
+  render();
+}
+
+function addMKGuest(e, mkId) {
+  e.preventDefault();
+  const m = state.masterclasses.find(x => x.id === mkId);
+  if (!m) return;
+  const name = document.getElementById("gName_" + mkId).value.trim();
+  const phone = document.getElementById("gPhone_" + mkId).value.trim();
+  if (!name) return;
+  m.guests = m.guests || [];
+  m.guests.push({ name, phone: phone || null, paid: false });
+  saveState();
+  showToast("Участник записан");
+  render();
+}
+
+function payMKGuest(mkId, idx) {
+  const m = state.masterclasses.find(x => x.id === mkId);
+  if (!m || !m.guests[idx] || m.guests[idx].paid) return;
+  m.guests[idx].paid = true;
+  if (m.price > 0) {
+    state.transactions.unshift({
+      id: uid(), kind: "income", category: "покупка", amount: m.price,
+      wallet: "сейф", method: "наличные", date: new Date().toISOString().slice(0, 10),
+      comment: `МК «${m.title}» — ${m.guests[idx].name}`, order_id: null
+    });
+  }
+  saveState();
+  showToast("Оплата за МК записана в выручку");
+  render();
+}
+
+function removeMKGuest(mkId, idx) {
+  const m = state.masterclasses.find(x => x.id === mkId);
+  if (!m) return;
+  m.guests.splice(idx, 1);
+  saveState();
+  render();
+}
+
+function updateMKStatus(mkId, status) {
+  const m = state.masterclasses.find(x => x.id === mkId);
+  if (m) { m.status = status; saveState(); render(); }
+}
+
+function deleteMK(mkId) {
+  if (!confirm("Удалить мастер-класс?")) return;
+  state.masterclasses = state.masterclasses.filter(x => x.id !== mkId);
+  saveState();
+  render();
+}
+
+let fundMetalTab = "gold";
+let fundHistoryExpanded = false;
+let fundHistorySearch = "";
+
+function renderFund() {
+  const isGold = fundMetalTab === "gold";
+  const items = isGold ? state.fund.gold : state.fund.silver;
+  const total = Object.values(items).reduce((a, b) => a + (Number(b) || 0), 0);
+  const norm = isGold ? Number(state.fund.goldNorm) : Number(state.fund.silverNorm);
+  const price = isGold ? Number(state.fund.goldPricePerGram) : Number(state.fund.silverPricePerGram);
+  const diff = total - norm;
+  const cats = Object.keys(items);
+
+  return `
+    <div class="page-head">
+      <h1>Фонд металлов</h1>
+      <div class="pills" style="margin:0;">
+        <button class="pill ${isGold ? "active" : ""}" onclick="fundMetalTab='gold';render()">Золото</button>
+        <button class="pill ${!isGold ? "active" : ""}" onclick="fundMetalTab='silver';render()">Серебро</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="grid-3">
+        <div class="stat-box">
+          <div class="stat-label">Всего в наличии</div>
+          <div class="stat-val tabular ${isGold ? "text-gold" : ""}">${total.toFixed(2)} г</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Обязательная норма</div>
+          <div class="stat-val tabular">${norm} г</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Статус нормы</div>
+          <div class="stat-val tabular ${diff < 0 ? "text-danger" : "text-success"}" style="font-size:16px;">
+            ${diff < 0 ? `Докупить ${Math.abs(diff).toFixed(2)} г (${rub(Math.abs(diff) * price)})` : `Запас +${diff.toFixed(2)} г`}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2-lg">
+      <div class="card">
+        <h2 style="margin-bottom:12px;">Разбивка по видам (${isGold ? "Золото" : "Серебро"})</h2>
+        <ul class="list">
+          ${cats.map(cat => `
+            <li class="list-item" style="background:var(--secondary);border:none;">
+              <span>${esc(cat)}</span>
+              <strong class="tabular">${(Number(items[cat]) || 0).toFixed(2)} г</strong>
+            </li>
+          `).join("")}
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2 style="margin-bottom:12px;">Движение металла (приход / расход)</h2>
+        <form onsubmit="moveMetal(event)">
+          <div class="grid-2" style="margin-bottom:8px;">
+            <select id="fmAction">
+              <option value="add">+ Поступление (докупка / приём)</option>
+              <option value="sub">- Расход (в работу / продажа)</option>
+            </select>
+            <select id="fmCat">
+              ${cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="grid-2" style="margin-bottom:8px;">
+            <input id="fmGrams" inputmode="decimal" placeholder="Вес в граммах (напр. 5 или 0.06)" required />
+            <input id="fmNote" placeholder="Комментарий (заказ, продажа...)" />
+          </div>
+          <button type="submit" class="btn btn-gold" style="width:100%;justify-content:center;">Записать движение</button>
+        </form>
+
+        <h2 style="margin:20px 0 10px;">Учет угара по заказу (норма 10%)</h2>
+        <form onsubmit="recordUgar(event)">
+          <div class="grid-2" style="margin-bottom:8px;">
+            <select id="ugSource">
+              <option value="client">Металл заказчика (экономия в лом)</option>
+              <option value="studio">Металл мастерской (списание + факт. угар)</option>
+            </select>
+            <select id="ugCat">
+              ${cats.map(c => `<option value="${esc(c)}" ${c.startsWith("Лом") ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="grid-3">
+            <input id="ugOrder" placeholder="Заказ / изделие" />
+            <input id="ugWeight" inputmode="decimal" placeholder="Вес изделия, г" required />
+            <input id="ugFact" inputmode="decimal" placeholder="Факт. угар, г" required />
+          </div>
+          <button type="submit" class="btn" style="width:100%;justify-content:center;margin-top:8px;">Записать угар</button>
+        </form>
+
+        ${currentRole === "owner" ? `
+          <h2 style="margin:20px 0 10px;">Настройки нормы и цены закупки</h2>
+          <form class="grid-3" onsubmit="saveFundSettings(event)">
+            <div>
+              <label style="font-size:11px;color:var(--muted);">Норма, г</label>
+              <input id="fmNorm" inputmode="decimal" value="${norm}" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);">Цена закупки, ₽/г</label>
+              <input id="fmPrice" inputmode="decimal" value="${price}" />
+            </div>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn" style="width:100%;justify-content:center;">Сохранить</button>
+            </div>
+          </form>
+        ` : ""}
+      </div>
+    </div>
+
+           <div class="card">
+      ${(() => {
+        const allHist = state.fund.history || [];
+        const q = fundHistorySearch.trim().toLowerCase();
+        const filtered = q
+          ? allHist.filter(h =>
+              (h.note || "").toLowerCase().includes(q) ||
+              (h.category || "").toLowerCase().includes(q) ||
+              String(Math.abs(Number(h.delta))).includes(q) ||
+              (h.date || "").toLowerCase().includes(q)
+            )
+          : allHist;
+        const limit = (fundHistoryExpanded || q) ? 100 : 2;
+        return `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+            <h2>История операций с металлом (${filtered.length})</h2>
+            ${!q && allHist.length > 2 ? `
+              <button class="btn btn-sm" onclick="fundHistoryExpanded = !fundHistoryExpanded; render();">
+                ${fundHistoryExpanded ? "Свернуть ▲" : `Показать все (${allHist.length}) ▼`}
+              </button>
+            ` : ""}
+          </div>
+          ${allHist.length > 0 ? `
+            <div style="margin-bottom:10px;">
+              <input id="fundHistSearchInput" placeholder="Поиск по комментарию, категории или весу (напр. 5 или припой)..." value="${esc(fundHistorySearch)}" oninput="fundHistorySearch=this.value;render();const el=document.getElementById('fundHistSearchInput');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+            </div>
+          ` : ""}
+          ${filtered.length === 0 ? `<p class="text-muted" style="font-size:13px;">Ничего не найдено.</p>` : ""}
+          <ul class="list">
+            ${filtered.slice(0, limit).map(h => `
+              <li class="list-item" style="padding:10px 14px;">
+                <div>
+                  <div style="font-size:13px;font-weight:500;">${h.metal === "gold" ? "Золото" : "Серебро"} · ${esc(h.category)} ${h.note ? `— ${esc(h.note)}` : ""}</div>
+                  <div class="text-muted" style="font-size:11px;">${h.date} · Роль: ${h.role}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <strong class="tabular ${h.delta >= 0 ? "text-success" : "text-danger"}">${h.delta >= 0 ? "+" : ""}${Number(h.delta).toFixed(2)} г</strong>
+                  ${currentRole === "owner" && !h.reverted ? `<button class="btn btn-sm" onclick="revertMetal('${h.id}')">Отменить</button>` : ""}
+                </div>
+              </li>
+            `).join("")}
+          </ul>
+        `;
+      })()}
+    </div>
+
+    <div class="card">
+      ${(() => {
+        const stats = (state.fund.ugarStats || []).filter(u => u.metal === fundMetalTab);
+        const avgPct = stats.length > 0
+          ? (stats.reduce((s, u) => s + u.percent, 0) / stats.length).toFixed(2)
+          : "0.00";
+        return `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+            <h2>Наблюдение за угаром (${isGold ? "Золото" : "Серебро"})</h2>
+            <span class="text-gold tabular" style="font-size:13px;font-weight:600;">Средний угар: ${avgPct}%</span>
+          </div>
+          ${stats.length === 0 ? `<p class="text-muted" style="font-size:13px;">Замеров угара пока нет.</p>` : ""}
+          <ul class="list">
+            ${stats.slice(0, 10).map(u => `
+              <li class="list-item" style="padding:8px 14px;">
+                <div>
+                  <div style="font-size:13px;font-weight:500;">${esc(u.orderNote)} (${esc(u.category)}) · Вес: ${u.weight} г</div>
+                  <div class="text-muted" style="font-size:11px;">${u.date} · Факт. угар: ${u.factUgar} г (${u.percent.toFixed(1)}%)</div>
+                </div>
+                <strong class="tabular ${u.diff >= 0 ? "text-success" : "text-danger"}">${u.diff >= 0 ? "+" : ""}${u.diff} г</strong>
+              </li>
+            `).join("")}
+          </ul>
+        `;
+      })()}
+    </div>
+  `;
+}
+
+function moveMetal(e) {
+  e.preventDefault();
+  const action = document.getElementById("fmAction").value;
+  const cat = document.getElementById("fmCat").value;
+  const grams = Number(document.getElementById("fmGrams").value.replace(/\s+/g, "").replace(",", "."));
+  const note = document.getElementById("fmNote").value.trim();
+  if (!Number.isFinite(grams) || grams <= 0) { alert("Введите вес в граммах"); return; }
+
+  const delta = action === "add" ? grams : -grams;
+  const bucket = fundMetalTab === "gold" ? state.fund.gold : state.fund.silver;
+  bucket[cat] = Math.max(0, (Number(bucket[cat]) || 0) + delta);
+
+  state.fund.history = state.fund.history || [];
+  state.fund.history.unshift({
+    id: uid(),
+    date: new Date().toLocaleString("ru-RU"),
+    metal: fundMetalTab,
+    category: cat,
+    delta,
+    note,
+    role: currentRole
+  });
+  saveState();
+  showToast("Движение металла записано");
+  render();
+}
+
+function saveFundSettings(e) {
+  e.preventDefault();
+  const norm = Number(document.getElementById("fmNorm").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  const price = Number(document.getElementById("fmPrice").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  if (fundMetalTab === "gold") {
+    state.fund.goldNorm = norm;
+    state.fund.goldPricePerGram = price;
+  } else {
+    state.fund.silverNorm = norm;
+    state.fund.silverPricePerGram = price;
+  }
+  saveState();
+  showToast("Настройки фонда обновлены");
+  render();
+}
+
+function revertMetal(id) {
+  const h = (state.fund.history || []).find(x => x.id === id);
+  if (!h || h.reverted) return;
+  if (!confirm(`Отменить запись (${h.delta > 0 ? "+" : ""}${h.delta} г) и вернуть вес?`)) return;
+
+  h.reverted = true;
+  const reverseDelta = -Number(h.delta);
+  const bucket = h.metal === "gold" ? state.fund.gold : state.fund.silver;
+  bucket[h.category] = Math.max(0, (Number(bucket[h.category]) || 0) + reverseDelta);
+
+  state.fund.history.unshift({
+    id: uid(),
+    date: new Date().toLocaleString("ru-RU"),
+    metal: h.metal,
+    category: h.category,
+    delta: reverseDelta,
+    note: `Отмена записи от ${h.date}${h.note ? ` (${h.note})` : ""}`,
+    role: currentRole,
+    reverted: true
+  });
+  saveState();
+  showToast("Запись отменена, вес скорректирован");
+  render();
+}
+
+function recordUgar(e) {
+  e.preventDefault();
+  const source = document.getElementById("ugSource").value;
+  const targetCat = document.getElementById("ugCat").value;
+  const orderNote = document.getElementById("ugOrder").value.trim() || "Заказ";
+  const weight = Number(document.getElementById("ugWeight").value.replace(/\s+/g, "").replace(",", "."));
+  const factUgar = Number(document.getElementById("ugFact").value.replace(/\s+/g, "").replace(",", "."));
+
+  if (!Number.isFinite(weight) || weight <= 0 || !Number.isFinite(factUgar) || factUgar < 0) {
+    alert("Введите корректный вес изделия и фактический угар");
+    return;
+  }
+
+  const normUgar = +(weight * 0.1).toFixed(3);
+  const diff = +(normUgar - factUgar).toFixed(3);
+  const percent = +((factUgar / weight) * 100).toFixed(2);
+  const bucket = fundMetalTab === "gold" ? state.fund.gold : state.fund.silver;
+
+  state.fund.history = state.fund.history || [];
+  state.fund.ugarStats = state.fund.ugarStats || [];
+
+  state.fund.ugarStats.unshift({
+    id: uid(),
+    date: new Date().toLocaleDateString("ru-RU"),
+    metal: fundMetalTab,
+    category: targetCat,
+    orderNote,
+    weight,
+    factUgar,
+    percent,
+    diff
+  });
+
+  if (source === "client") {
+    bucket[targetCat] = Math.max(0, (Number(bucket[targetCat]) || 0) + diff);
+    state.fund.history.unshift({
+      id: uid(),
+      date: new Date().toLocaleString("ru-RU"),
+      metal: fundMetalTab,
+      category: targetCat,
+      delta: diff,
+      note: `Угар (${orderNote}): норма 10% (${normUgar} г), факт ${factUgar} г (${percent}%)`,
+      role: currentRole
+    });
+  } else {
+    const totalSpent = +(weight + factUgar).toFixed(3);
+    bucket[targetCat] = Math.max(0, (Number(bucket[targetCat]) || 0) - totalSpent);
+    state.fund.history.unshift({
+      id: uid(),
+      date: new Date().toLocaleString("ru-RU"),
+      metal: fundMetalTab,
+      category: targetCat,
+      delta: -totalSpent,
+      note: `Изделие ${weight} г + угар ${factUgar} г (${percent}%, ${orderNote})`,
+      role: currentRole
+    });
+  }
+
+  saveState();
+  showToast(`Угар записан: ${percent}% (разница ${diff >= 0 ? "+" : ""}${diff} г)`);
+  render();
+}
+
+let stoneSearch = "";
+let stoneSizeMin = "";
+let stoneSizeMax = "";
+let stonePriceMin = "";
+let stonePriceMax = "";
+let stoneOnlyInStock = false;
+let stoneHistoryExpanded = false;
+let stoneHistorySearch = "";
+
+function resetStoneFilters() {
+  stoneSearch = "";
+  stoneSizeMin = "";
+  stoneSizeMax = "";
+  stonePriceMin = "";
+  stonePriceMax = "";
+  stoneOnlyInStock = false;
+  render();
+}
+
+function renderStones() {
+  const allStones = state.stones || [];
+  const q = stoneSearch.trim().toLowerCase();
+  const sMin = stoneSizeMin !== "" ? Number(stoneSizeMin.replace(",", ".")) : null;
+  const sMax = stoneSizeMax !== "" ? Number(stoneSizeMax.replace(",", ".")) : null;
+  const pMin = stonePriceMin !== "" ? Number(stonePriceMin.replace(/\s+/g, "").replace(",", ".")) : null;
+  const pMax = stonePriceMax !== "" ? Number(stonePriceMax.replace(/\s+/g, "").replace(",", ".")) : null;
+
+  const list = allStones.filter(s => {
+    if (stoneOnlyInStock && (Number(s.qty) || 0) <= 0) return false;
+    if (q) {
+      const hay = `${s.name || ""} ${s.color || ""} ${s.cut || ""} ${s.date || ""} ${s.size || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    const sz = Number(s.size);
+    if (sMin !== null && Number.isFinite(sMin) && (!Number.isFinite(sz) || sz < sMin)) return false;
+    if (sMax !== null && Number.isFinite(sMax) && (!Number.isFinite(sz) || sz > sMax)) return false;
+
+    const pr = Number(s.price) || 0;
+    if (pMin !== null && Number.isFinite(pMin) && pr < pMin) return false;
+    if (pMax !== null && Number.isFinite(pMax) && pr > pMax) return false;
+
+    return true;
+  });
+
+  const totalCount = allStones.reduce((sum, s) => sum + (Number(s.qty) || 0), 0);
+  const totalValue = allStones.reduce((sum, s) => sum + (Number(s.qty) || 0) * (Number(s.price) || 0), 0);
+  const filteredCount = list.reduce((sum, s) => sum + (Number(s.qty) || 0), 0);
+  const hasFilters = q || sMin !== null || sMax !== null || pMin !== null || pMax !== null || stoneOnlyInStock;
+
+  return `
+    <div class="page-head"><h1>Камни в наличии</h1></div>
+
+    <div class="grid-3" style="margin-bottom:16px;">
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">Всего камней на складе</div>
+        <div class="stat-val tabular text-gold">${totalCount} шт.</div>
+      </div>
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">Общая стоимость склада</div>
+        <div class="stat-val tabular text-success">${rub(totalValue)}</div>
+      </div>
+      <div class="card" style="margin:0;padding:14px;">
+        <div class="stat-label">Найдено по фильтру</div>
+        <div class="stat-val tabular">${list.length} поз. (${filteredCount} шт.)</div>
+      </div>
+    </div>
+
+    <form class="card" onsubmit="addStone(event)">
+      <h2 style="margin-bottom:10px;">Добавить камни на склад</h2>
+      <div class="grid-3" style="margin-bottom:8px;">
+        <input id="stName" placeholder="Камень (напр. Топаз, Бриллиант)" required />
+        <input id="stColor" placeholder="Цвет (напр. голубой, белый)" />
+        <input id="stCut" placeholder="Огранка / форма (напр. круг, груша)" />
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <input id="stSize" inputmode="decimal" placeholder="Размер в мм (число, напр. 2.5)" />
+        <input id="stDate" type="date" value="${new Date().toISOString().slice(0, 10)}" />
+      </div>
+      <div class="grid-3">
+        <input id="stQty" type="number" min="1" placeholder="Количество, шт." required />
+        <input id="stPrice" inputmode="decimal" placeholder="Цена за 1 шт., ₽" />
+        <button type="submit" class="btn btn-gold" style="justify-content:center;">Добавить на склад</button>
+      </div>
+    </form>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <h2>Подбор и поиск камней</h2>
+        ${hasFilters ? `<button class="btn btn-sm" onclick="resetStoneFilters()">Сбросить фильтры</button>` : ""}
+      </div>
+      <div style="margin-bottom:8px;">
+        <input id="stoneSearchInput" placeholder="Поиск по названию, цвету, огранке или дате..." value="${esc(stoneSearch)}" oninput="stoneSearch=this.value;render();const el=document.getElementById('stoneSearchInput');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input id="stSMin" inputmode="decimal" placeholder="Размер от, мм (напр. 2)" value="${esc(stoneSizeMin)}" oninput="stoneSizeMin=this.value;render();const el=document.getElementById('stSMin');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+          <span class="text-muted">—</span>
+          <input id="stSMax" inputmode="decimal" placeholder="до, мм (напр. 3)" value="${esc(stoneSizeMax)}" oninput="stoneSizeMax=this.value;render();const el=document.getElementById('stSMax');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input id="stPMin" inputmode="decimal" placeholder="Цена от, ₽" value="${esc(stonePriceMin)}" oninput="stonePriceMin=this.value;render();const el=document.getElementById('stPMin');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+          <span class="text-muted">—</span>
+          <input id="stPMax" inputmode="decimal" placeholder="до, ₽" value="${esc(stonePriceMax)}" oninput="stonePriceMax=this.value;render();const el=document.getElementById('stPMax');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+        </div>
+      </div>
+      <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;">
+        <input type="checkbox" style="width:auto;" ${stoneOnlyInStock ? "checked" : ""} onchange="stoneOnlyInStock=this.checked;render()" />
+        Показывать только камни в наличии (остаток больше 0)
+      </label>
+    </div>
+
+    ${list.length === 0 ? `<p class="text-muted" style="text-align:center;padding:24px;">По выбранным параметрам камней не найдено.</p>` : ""}
+
+    <ul class="list" style="margin-bottom:16px;">
+      ${list.map(s => {
+        const qty = Number(s.qty) || 0;
+        const lowStock = qty > 0 && qty <= 2;
+        return `
+          <li class="card" style="margin-bottom:8px;padding:14px 16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div>
+                <div style="font-weight:600;">
+                  ${esc(s.name)}
+                  ${s.color ? `· ${esc(s.color)}` : ""}
+                  ${s.cut ? `· ${esc(s.cut)}` : ""}
+                  ${s.size ? `<span class="text-gold">(${esc(String(s.size))} мм)</span>` : ""}
+                </div>
+                <div class="text-muted" style="font-size:12px;">
+                  Остаток: <strong class="${qty === 0 ? "text-danger" : lowStock ? "text-warning" : ""}" style="${qty > 2 ? "color:var(--text);" : ""}">${qty} шт.${lowStock ? " (мало)" : ""}</strong>
+                  · Цена: ${rub(s.price)}/шт.
+                  · Сумма: <strong class="text-success">${rub(qty * (Number(s.price) || 0))}</strong>
+                  ${s.date ? `· Поступление: ${s.date.split("-").reverse().join(".")}` : ""}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                ${qty > 0 ? `<button class="btn btn-sm" onclick="useStone('${s.id}')">Списать в заказ</button>` : `<span class="text-danger" style="font-size:12px;">Нет в наличии</span>`}
+                <button class="btn btn-sm" onclick="restockStone('${s.id}')">+ Пополнить</button>
+                ${currentRole === "owner" ? `<button class="btn-icon" onclick="deleteStone('${s.id}')">Удалить</button>` : ""}
+              </div>
+            </div>
+          </li>
+        `;
+      }).join("")}
+    </ul>
+
+    <div class="card">
+      ${(() => {
+        const allHist = state.stoneHistory || [];
+        const hq = stoneHistorySearch.trim().toLowerCase();
+        const filteredHist = hq
+          ? allHist.filter(h =>
+              (h.name || "").toLowerCase().includes(hq) ||
+              (h.note || "").toLowerCase().includes(hq) ||
+              String(Math.abs(Number(h.delta))).includes(hq) ||
+              (h.date || "").toLowerCase().includes(hq)
+            )
+          : allHist;
+        const limit = (stoneHistoryExpanded || hq) ? 100 : 2;
+        return `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+            <h2>История движения камней (${filteredHist.length})</h2>
+            ${!hq && allHist.length > 2 ? `
+              <button class="btn btn-sm" onclick="stoneHistoryExpanded = !stoneHistoryExpanded; render();">
+                ${stoneHistoryExpanded ? "Свернуть ▲" : `Показать все (${allHist.length}) ▼`}
+              </button>
+            ` : ""}
+          </div>
+          ${allHist.length > 0 ? `
+            <div style="margin-bottom:10px;">
+              <input id="stoneHistSearchInput" placeholder="Поиск по истории (камень, заказ, количество, дата)..." value="${esc(stoneHistorySearch)}" oninput="stoneHistorySearch=this.value;render();const el=document.getElementById('stoneHistSearchInput');if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}" />
+            </div>
+          ` : ""}
+          ${filteredHist.length === 0 ? `<p class="text-muted" style="font-size:13px;">Записей не найдено.</p>` : ""}
+          <ul class="list">
+            ${filteredHist.slice(0, limit).map(h => `
+              <li class="list-item" style="padding:8px 14px;">
+                <div>
+                  <div style="font-size:13px;font-weight:500;">${esc(h.name)} ${h.note ? `— ${esc(h.note)}` : ""}</div>
+                  <div class="text-muted" style="font-size:11px;">${h.date} · Роль: ${h.role}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <strong class="tabular ${h.delta >= 0 ? "text-success" : "text-danger"}">${h.delta >= 0 ? "+" : ""}${h.delta} шт.</strong>
+                  ${currentRole === "owner" && !h.reverted && h.stoneId ? `<button class="btn btn-sm" onclick="revertStone('${h.id}')">Отменить</button>` : ""}
+                </div>
+              </li>
+            `).join("")}
+          </ul>
+        `;
+      })()}
+    </div>
+  `;
+}
+
+function formatStoneLabel(s) {
+  const parts = [s.name, s.color, s.cut, s.size ? `${s.size} мм` : ""].filter(Boolean);
+  return parts.join(" · ");
+}
+
+function addStone(e) {
+  e.preventDefault();
+  const name = document.getElementById("stName").value.trim();
+  const color = document.getElementById("stColor").value.trim();
+  const cut = document.getElementById("stCut").value.trim();
+  const sizeRaw = document.getElementById("stSize").value.replace(",", ".").trim();
+  const size = sizeRaw !== "" && Number.isFinite(Number(sizeRaw)) ? Number(sizeRaw) : null;
+  const date = document.getElementById("stDate").value || new Date().toISOString().slice(0, 10);
+  const qty = Math.max(1, Number(document.getElementById("stQty").value) || 1);
+  const price = Number(document.getElementById("stPrice").value.replace(/\s+/g, "").replace(",", ".")) || 0;
+  if (!name) return;
+
+  state.stones = state.stones || [];
+  state.stoneHistory = state.stoneHistory || [];
+
+  const existing = state.stones.find(s =>
+    s.name.toLowerCase() === name.toLowerCase() &&
+    (s.color || "").toLowerCase() === color.toLowerCase() &&
+    (s.cut || "").toLowerCase() === cut.toLowerCase() &&
+    s.size === size &&
+    Number(s.price) === price
+  );
+
+  let targetStone;
+  if (existing) {
+    existing.qty = (Number(existing.qty) || 0) + qty;
+    existing.date = date;
+    targetStone = existing;
+  } else {
+    targetStone = { id: uid(), name, color: color || null, cut: cut || null, size, date, qty, price };
+    state.stones.unshift(targetStone);
+  }
+
+  state.stoneHistory.unshift({
+    id: uid(),
+    stoneId: targetStone.id,
+    date: new Date().toLocaleString("ru-RU"),
+    name: formatStoneLabel(targetStone),
+    delta: qty,
+    note: existing ? "Пополнение существующей позиции" : "Поступление на склад",
+    role: currentRole
+  });
+
+  saveState();
+  showToast(existing ? "Остаток пополнен" : "Камни добавлены на склад");
+  render();
+}
+
+function useStone(id) {
+  const s = (state.stones || []).find(x => x.id === id);
+  if (!s || s.qty <= 0) return;
+  const countStr = prompt(`Сколько штук «${s.name}» списать? (в наличии: ${s.qty} шт.)`, "1");
+  if (!countStr) return;
+  const count = Number(countStr);
+  if (!Number.isFinite(count) || count <= 0 || count > s.qty) {
+    alert("Некорректное количество");
+    return;
+  }
+  const orderNote = prompt("Укажите номер заказа или комментарий:", "В заказ") || "В заказ";
+  s.qty -= count;
+  state.stoneHistory = state.stoneHistory || [];
+  state.stoneHistory.unshift({
+    id: uid(),
+    stoneId: s.id,
+    date: new Date().toLocaleString("ru-RU"),
+    name: formatStoneLabel(s),
+    delta: -count,
+    note: orderNote,
+    role: currentRole
+  });
+  saveState();
+  showToast(`Списано ${count} шт.`);
+  render();
+}
+
+function restockStone(id) {
+  const s = (state.stones || []).find(x => x.id === id);
+  if (!s) return;
+  const countStr = prompt(`Сколько штук «${s.name}» добавить?`, "1");
+  if (!countStr) return;
+  const count = Number(countStr);
+  if (!Number.isFinite(count) || count <= 0) return;
+  s.qty += count;
+  state.stoneHistory = state.stoneHistory || [];
+  state.stoneHistory.unshift({
+    id: uid(),
+    stoneId: s.id,
+    date: new Date().toLocaleString("ru-RU"),
+    name: formatStoneLabel(s),
+    delta: count,
+    note: "Пополнение остатка",
+    role: currentRole
+  });
+  saveState();
+  showToast(`Добавлено ${count} шт.`);
+  render();
+}
+
+function revertStone(histId) {
+  const h = (state.stoneHistory || []).find(x => x.id === histId);
+  if (!h || h.reverted) return;
+  const s = (state.stones || []).find(x => x.id === h.stoneId);
+  if (!s) { alert("Позиция камня уже удалена со склада"); return; }
+  if (!confirm(`Отменить операцию (${h.delta > 0 ? "+" : ""}${h.delta} шт.) и вернуть остаток?`)) return;
+
+  h.reverted = true;
+  const reverseDelta = -Number(h.delta);
+  s.qty = Math.max(0, (Number(s.qty) || 0) + reverseDelta);
+
+  state.stoneHistory.unshift({
+    id: uid(),
+    stoneId: s.id,
+    date: new Date().toLocaleString("ru-RU"),
+    name: h.name,
+    delta: reverseDelta,
+    note: `Отмена записи от ${h.date}${h.note ? ` (${h.note})` : ""}`,
+    role: currentRole,
+    reverted: true
+  });
+  saveState();
+  showToast("Операция отменена, остаток скорректирован");
+  render();
+}
+
+function deleteStone(id) {
+  if (!confirm("Удалить позицию из списка камней?")) return;
+  state.stones = (state.stones || []).filter(x => x.id !== id);
+  saveState();
+  render();
+}
+
+function renderClients() {
+  const list = state.clients.filter(c => (c.name + (c.phone || "")).toLowerCase().includes(clientSearch.toLowerCase()));
+  return `
+    <div class="page-head"><h1>Клиенты</h1></div>
+    <form class="card form-grid" onsubmit="createClient(event)">
+      <input id="clName" placeholder="Имя" required />
+      <input id="clPhone" placeholder="Телефон" />
+      <input id="clNotes" placeholder="Размер кольца, пожелания…" />
+      <button type="submit" class="btn btn-gold">Добавить</button>
+    </form>
+    <div style="margin-bottom:14px;">
+      <input placeholder="Поиск по имени или телефону" value="${esc(clientSearch)}" oninput="clientSearch=this.value;render()" />
+    </div>
+    <ul class="list">
+      ${list.map(c => {
+        const own = state.orders.filter(o => o.client_id === c.id);
+        return `
+          <li class="card" style="margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;">
+              <strong>${esc(c.name)}</strong>
+              <button class="btn-icon" onclick="deleteClient('${c.id}')">🗑</button>
+            </div>
+            <div class="text-muted" style="font-size:12px;">${esc(c.phone || "без телефона")}${c.notes ? ` · ${esc(c.notes)}` : ""}</div>
+            ${own.length > 0 ? `
+              <ul style="margin-top:8px;padding-left:14px;font-size:13px;" class="text-muted">
+                ${own.map(o => `<li>${o.created_at.slice(0, 10).split("-").reverse().join(".")} · ${esc(o.title)} · ${esc(o.status)}${o.price ? ` · ${rub(o.price)}` : ""}</li>`).join("")}
+              </ul>
+            ` : ""}
+          </li>
+        `;
+      }).join("")}
+      ${list.length === 0 ? `<p class="text-muted" style="text-align:center;padding:24px;">Клиентов пока нет.</p>` : ""}
+    </ul>
+  `;
+}
+
+function createClient(e) {
+  e.preventDefault();
+  const name = document.getElementById("clName").value.trim();
+  if (!name) return;
+  state.clients.unshift({
+    id: uid(), name,
+    phone: document.getElementById("clPhone").value.trim() || null,
+    notes: document.getElementById("clNotes").value.trim() || null
+  });
+  saveState();
+  showToast("Клиент добавлен");
+  render();
+}
+
+function deleteClient(id) {
+  if (!confirm("Удалить клиента?")) return;
+  state.clients = state.clients.filter(x => x.id !== id);
+  saveState();
+  render();
+}
+
+let modalKind = "expense";
+let modalCat = "изготовление";
+
+function openAddModal(preset = {}) {
+  modalKind = preset.kind || "expense";
+  modalCat = preset.category || (modalKind === "income" ? INCOME_CATEGORIES[0] : EXPENSE_CATEGORIES[0]);
+  document.getElementById("txAmount").value = "";
+  document.getElementById("txComment").value = "";
+  document.getElementById("txDate").value = new Date().toISOString().slice(0, 10);
+  document.getElementById("txWallet").innerHTML = WALLETS.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
+  document.getElementById("txMethod").innerHTML = METHODS.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  document.getElementById("txOrder").innerHTML = `<option value="">— без заказа —</option>` + state.orders.map(o => `<option value="${o.id}" ${preset.orderId === o.id ? "selected" : ""}>${esc(o.title)}</option>`).join("");
+  updateModalKindUI();
+  document.getElementById("addModal").classList.add("open");
+  setTimeout(() => document.getElementById("txAmount").focus(), 50);
+}
+
+function closeAddModal() {
+  document.getElementById("addModal").classList.remove("open");
+}
+
+function setModalKind(k) {
+  modalKind = k;
+  modalCat = k === "income" ? INCOME_CATEGORIES[0] : EXPENSE_CATEGORIES[0];
+  updateModalKindUI();
+}
+
+function updateModalKindUI() {
+  document.getElementById("btnKindExpense").classList.toggle("active", modalKind === "expense");
+  document.getElementById("btnKindIncome").classList.toggle("active", modalKind === "income");
+  const cats = modalKind === "income" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
+  document.getElementById("modalCategories").innerHTML = cats.map(c =>
+    `<button type="button" class="chip ${modalCat === c ? "active" : ""}" onclick="modalCat='${esc(c)}';updateModalKindUI()">${esc(c)}</button>`
+  ).join("");
+}
+
+function saveTransaction(e) {
+  e.preventDefault();
+  const num = Number(document.getElementById("txAmount").value.replace(/\s+/g, "").replace(",", "."));
+  if (!Number.isFinite(num) || num <= 0) { alert("Введите корректную сумму"); return; }
+  state.transactions.unshift({
+    id: uid(),
+    kind: modalKind,
+    amount: num,
+    category: modalCat,
+    wallet: document.getElementById("txWallet").value,
+    method: document.getElementById("txMethod").value,
+    date: document.getElementById("txDate").value,
+    order_id: document.getElementById("txOrder").value || null,
+    comment: document.getElementById("txComment").value.trim() || null
+  });
+  saveState();
+  closeAddModal();
+  showToast("Записано");
+  render();
+}
+
+function exportBackup() {
+  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `masterskaya-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+}
+
+function importBackup(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+      if (data.transactions) {
+        state = { ...state, ...data };
+        saveState();
+        showToast("База успешно загружена");
+        render();
+      }
+    } catch { alert("Не удалось прочитать файл резервной копии"); }
+  };
+  reader.readAsText(file);
+}
+
+function importSQL(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = reader.result;
+    const regex = /\('(\d{4}-\d{2}-\d{2})',\s*'(income|expense)',\s*'([^']*)',\s*([\d.]+),\s*'([^']*)',\s*(?:'([^']*)'|null),\s*(?:'([^']*)'|null)\)/gi;
+    let match, count = 0;
+    while ((match = regex.exec(text)) !== null) {
+      state.transactions.push({
+        id: uid(), date: match[1], kind: match[2], category: match[3],
+        amount: Number(match[4]), wallet: match[5], method: match[6] || null,
+        comment: match[7] || null, order_id: null
+      });
+      count++;
+    }
+    if (count > 0) {
+      saveState();
+      selectedMonth = state.transactions[0].date.slice(0, 7);
+      showToast(`Загружено операций: ${count}`);
+      render();
+    } else {
+      alert("Не найдено записей в SQL-файле");
+    }
+  };
+  reader.readAsText(file);
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function render() {
+  const roleEl = document.getElementById("roleSelect");
+  if (roleEl) roleEl.value = currentRole;
+
+  const visibleTabs = ALL_TABS.filter(t => t.roles.includes(currentRole));
+  document.getElementById("desktopNav").innerHTML = visibleTabs.map(t =>
+    `<button class="nav-btn ${currentTab === t.id ? "active" : ""}" onclick="setTab('${t.id}')">${t.label}</button>`
+  ).join("");
+  document.getElementById("mobileNav").innerHTML = visibleTabs.map(t =>
+    `<button class="mob-btn ${currentTab === t.id ? "active" : ""}" onclick="setTab('${t.id}')"><span>${t.icon}</span><span>${t.label}</span></button>`
+  ).join("");
+
+       const app = document.getElementById("app");
+  if (currentTab === "dashboard") app.innerHTML = renderDashboard();
+  else if (currentTab === "fund") app.innerHTML = renderFund();
+  else if (currentTab === "stones") app.innerHTML = renderStones();
+  else if (currentTab === "operations") app.innerHTML = renderOperations();
+  else if (currentTab === "orders") app.innerHTML = renderOrders();
+  else if (currentTab === "repairs") app.innerHTML = renderRepairs();
+  else if (currentTab === "masterclasses") app.innerHTML = renderMasterclasses();
+  else if (currentTab === "payments") app.innerHTML = renderPayments();
+  else if (currentTab === "clients") app.innerHTML = renderClients();
+}
+
+loadState();
+if (state.transactions.length > 0 && !state.transactions.some(t => t.date.startsWith(selectedMonth))) {
+  selectedMonth = state.transactions[0].date.slice(0, 7);
+}
+render();
+</script>
+</body>
+</html>
